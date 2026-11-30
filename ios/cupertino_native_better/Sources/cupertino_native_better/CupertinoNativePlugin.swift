@@ -56,6 +56,11 @@ public class CupertinoNativePlugin: NSObject, FlutterPlugin {
     // Factory is available on all iOS, runtime check happens inside
     let searchScaffoldFactory = CNSearchScaffoldViewFactory(messenger: registrar.messenger())
     registrar.register(searchScaffoldFactory, withId: "CNSearchScaffold")
+
+    // CNToolbar: a UIToolbar where the widget is laid out (iOS 26+),
+    // ported from upstream v2.14.
+    let toolbarFactory = CNToolbarViewFactory(messenger: registrar.messenger())
+    registrar.register(toolbarFactory, withId: "CNToolbar")
   }
 
   public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
