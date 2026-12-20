@@ -14,6 +14,20 @@ class CNLayoutNotifyingView: UIView {
     }
 }
 
+/// A tab bar that reports every layout pass of its own.
+///
+/// On iOS 26 the search orb is laid out inside the bar's own pass, after
+/// the container's, so a rotation or the bar sliding back can move the orb
+/// without the container laying out again.
+class CNLayoutNotifyingTabBar: UITabBar {
+    var onLayout: (() -> Void)?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?()
+    }
+}
+
 /// iOS 26+ native tab bar with search support.
 /// Uses UITabBar with UITabBarSystemItem.search for native liquid glass morphing effect.
 @available(iOS 26.0, *)
@@ -40,18 +54,27 @@ class CupertinoTabBarSearchPlatformView: NSObject, FlutterPlatformView, UITabBar
     private var tabBar: UITabBar?
 
     /// When true, Dart is drawing its own Flutter widget over the search orb,
-    /// and the orb is a plain button rather than a search affordance. It is
-    /// then not a tab bar item at all: a bare `UITabBar` (no
-    /// `UITabBarController`) lays a `.search` system item out as one more
-    /// tab inside its own pill, which takes the selection when tapped. So
-    /// the orb is our own Liquid Glass circle beside the bar ([orb]), and
-    /// its frame is reported back on every layout pass.
+    /// and the orb is a plain button rather than a search affordance. Its
+    /// frame is reported back on every layout pass.
     private var searchOverlay: Bool = false
 
-    /// The detached orb, in [searchOverlay] mode only.
+    /// Whether the overlay's orb is our own view beside the bar ([orb])
+    /// rather than the `.search` system item. On iOS 27 a bare `UITabBar`
+    /// (no `UITabBarController`) lays the system item out as one more tab
+    /// inside its pill, which takes the selection when tapped, so the orb
+    /// has to be ours. iOS 26 sets the system item apart as its own orb,
+    /// and ours went wrong there (no glass, the mark drawn inside the bar's
+    /// pill on 26.6.1), so iOS 26 keeps the system item.
+    private var detachedOrb: Bool {
+        guard searchOverlay else { return false }
+        if #available(iOS 27.0, *) { return true }
+        return false
+    }
+
+    /// The detached orb, in [detachedOrb] mode only.
     private var orb: UIVisualEffectView?
 
-    /// The bar's trailing constraint. In [searchOverlay] mode it gives up
+    /// The bar's trailing constraint. In [detachedOrb] mode it gives up
     /// the orb's width plus [orbGap], so the bar's pill ends where the orb
     /// begins and the orb takes the bar's own edge margin on its far side.
     private var barTrailing: NSLayoutConstraint?
@@ -203,7 +226,11 @@ class CupertinoTabBarSearchPlatformView: NSObject, FlutterPlatformView, UITabBar
 
     private func setupUI() {
         // Create native UITabBar - gets liquid glass morphing effect on iOS 26+
-        let bar = UITabBar(frame: .zero)
+        let bar = CNLayoutNotifyingTabBar(frame: .zero)
+        bar.onLayout = { [weak self] in
+            self?.layoutOrb()
+            self?.reportSearchItemFrameIfNeeded()
+        }
         tabBar = bar
         bar.delegate = self
         bar.translatesAutoresizingMaskIntoConstraints = false
@@ -256,10 +283,10 @@ class CupertinoTabBarSearchPlatformView: NSObject, FlutterPlatformView, UITabBar
             bar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
 
-        if searchOverlay { setupOrb() }
+        if detachedOrb { setupOrb() }
     }
 
-    // MARK: - Detached orb (searchOverlay)
+    // MARK: - Detached orb (detachedOrb)
 
     /// A Liquid Glass circle beside the bar, sized and placed by [layoutOrb].
     /// Interactive glass gives it the system's press response; the tap goes
@@ -285,14 +312,17 @@ class CupertinoTabBarSearchPlatformView: NSObject, FlutterPlatformView, UITabBar
 
     /// The bar's floating pill, in the container's space: the widest of the
     /// bar's own subviews that is inset from its edges (the full-width
-    /// background views aren't). Nil before the first layout.
+    /// background views aren't). Nil before the first layout. No share of
+    /// the bar's width is required: in landscape the pill is only about 40%
+    /// of it, and asking for half left the orb at its portrait spot, over
+    /// the second tab.
     private func barPillFrame() -> CGRect? {
         guard let bar = tabBar, bar.bounds.width > 0 else { return nil }
         let pill = bar.subviews
             .filter {
                 !$0.isHidden && $0.frame.height >= 30
                     && $0.frame.minX > 0.5 && $0.frame.width < bar.bounds.width - 1
-                    && $0.frame.width > bar.bounds.width * 0.5
+                    && $0.frame.width > $0.frame.height
             }
             .max { $0.frame.width < $1.frame.width }
         guard let pill else { return nil }
@@ -434,16 +464,24 @@ class CupertinoTabBarSearchPlatformView: NSObject, FlutterPlatformView, UITabBar
             items.append(item)
         }
 
-        // With an overlay the orb is our own view beside the bar, not an
-        // item in it (see `searchOverlay`).
-        if searchOverlay {
+        // On iOS 27 the overlay's orb is our own view beside the bar, not
+        // an item in it (see `detachedOrb`).
+        if detachedOrb {
             searchItemIndex = -1
             return items
         }
 
         // Add search tab using UITabBarSystemItem.search for native iOS 26 liquid glass styling
         let searchItem = UITabBarItem(tabBarSystemItem: .search, tag: 9999)
-        if !searchLabel.isEmpty {
+        if searchOverlay {
+            // Dart paints a Flutter widget over this orb, so blank the
+            // magnifying glass and the label. Using a transparent image of the
+            // usual icon size (rather than nil) keeps UIKit sizing the orb
+            // exactly as it would with a real icon — nil collapses it.
+            searchItem.image = Self.transparentImage(side: Self.defaultIconSize)
+            searchItem.selectedImage = searchItem.image
+            searchItem.title = nil
+        } else if !searchLabel.isEmpty {
             searchItem.title = searchLabel
             applyLabelFont(to: searchItem)
         }
@@ -451,6 +489,14 @@ class CupertinoTabBarSearchPlatformView: NSObject, FlutterPlatformView, UITabBar
         searchItemIndex = items.count - 1
 
         return items
+    }
+
+    /// A fully transparent square image, used to reserve the orb's icon slot
+    /// without drawing anything into it.
+    private static func transparentImage(side: CGFloat) -> UIImage {
+        let size = CGSize(width: side, height: side)
+        return UIGraphicsImageRenderer(size: size).image { _ in }
+            .withRenderingMode(.alwaysOriginal)
     }
 
     /// Locates the search orb and reports its frame (in the container's
@@ -469,6 +515,16 @@ class CupertinoTabBarSearchPlatformView: NSObject, FlutterPlatformView, UITabBar
         }
         guard let bar = tabBar, bar.bounds.width > 0 else { return nil }
 
+        // On iOS 26 the orb is its own glass circle (62pt on a 16 Pro Max,
+        // seen 2026-12-20), and the bar lays it out in its own pass, where it
+        // passes through small and empty frames on the way. Reporting one of
+        // those drew the overlay squeezed into the orb's corner. So take only
+        // the trailing-most roughly square view at least 44pt on a side: the
+        // pill's items are wider than they are tall, and icons are smaller.
+        if let orbFrame = trailingSquareFrame(in: bar) {
+            return orbFrame
+        }
+
         let candidates = bar.subviews.filter { view in
             view.frame.width > 0
                 && view.frame.height > 0
@@ -480,6 +536,33 @@ class CupertinoTabBarSearchPlatformView: NSObject, FlutterPlatformView, UITabBar
         let frameInContainer = container.convert(orb.bounds, from: orb)
         return frameInContainer.isEmpty ? nil : frameInContainer
     }
+
+    /// The trailing-most visible, roughly square view under [root] that is
+    /// at least 44pt on a side, in the container's space; of those ending
+    /// at the same edge, the largest (the orb, not something inside it).
+    private func trailingSquareFrame(in root: UIView) -> CGRect? {
+        var best: CGRect?
+        func visit(_ view: UIView) {
+            for sub in view.subviews where !sub.isHidden && sub.alpha > 0.01 {
+                let f = container.convert(sub.bounds, from: sub)
+                if f.height >= 44, f.width >= 44,
+                   abs(f.width - f.height) <= f.height * 0.25 {
+                    if let b = best {
+                        if f.maxX > b.maxX + 0.5
+                            || (abs(f.maxX - b.maxX) <= 0.5 && f.height > b.height) {
+                            best = f
+                        }
+                    } else {
+                        best = f
+                    }
+                }
+                visit(sub)
+            }
+        }
+        visit(root)
+        return best
+    }
+
 
     private static func framePayload(_ rect: CGRect) -> [String: Double] {
         return [
@@ -731,6 +814,16 @@ class CupertinoTabBarSearchPlatformView: NSObject, FlutterPlatformView, UITabBar
     func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
         // Check if search item was tapped
         if item.tag == 9999 {
+            // With an overlay the orb is a plain button: hand the selection
+            // back to the tab it came from.
+            if searchOverlay {
+                if let items = tabBar.items, selectedIndex >= 0,
+                   selectedIndex < items.count, selectedIndex != searchItemIndex {
+                    tabBar.selectedItem = items[selectedIndex]
+                }
+                channel.invokeMethod("searchActiveChanged", arguments: ["isActive": true])
+                return
+            }
             // Don't restore previous selection - let search tab stay selected
             // This matches adaptive_platform_ui behavior
             // Notify Flutter search was activated
